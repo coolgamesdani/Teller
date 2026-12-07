@@ -9,6 +9,7 @@
 //   f | b | r  Richtung vorwaerts | rueckwaerts | umkehren
 //   a <wert>   Beschleunigung in PWM-Stufen pro Sekunde (0 = sofort)
 //   g | s      Start | Stopp (s stoppt immer alle Motoren sofort)
+//   e [0|1]    Freigabe-Pegel an D27: e 1 = HIGH frei, e 0 = LOW frei, e = umschalten
 //   ?          Status
 // "vorwaerts" heisst: das Rad rollt vorwaerts (Einbaurichtung wie in Teller.ino).
 // Die Motoren laufen erst oberhalb der Anfahrschwelle (am Boden ~200..230).
@@ -17,7 +18,8 @@
 // setzt alle Sollwerte auf einmal. Danach gilt ein Watchdog: kommt 500 ms
 // lang kein M-Befehl (Kabel ab, Fenster zu), stoppen alle Motoren und der
 // Treiber wird ueber ENABLE_PIN (GPIO 27) gesperrt.
-// Solange das laeuft, kommt alle 100 ms "@ ist1..ist4 soll1..soll4 akku_mV" zurueck.
+// Solange das laeuft, kommt alle 100 ms
+// "@ ist1..ist4 soll1..soll4 akku_mV freipegel pegel_d27" zurueck.
 // ==========================================================
 
 // Am Test-ESP32 ist GPIO 27 (in Teller.ino Pin A von M4) die Freigabe des
@@ -25,10 +27,12 @@
 const int motorPinA[4] = { 21, 5, 25, -1 };   // M1, M2, M3, M4
 const int motorPinB[4] = { 19, 17, 26, -1 };  // m1, m2, m3, m4
 
-// Freigabe des Treibers: HIGH = Motoren duerfen laufen. Ist nur HIGH, solange
-// Befehle kommen; nach Stopp, Watchdog oder Reset ist der Treiber gesperrt.
+// Freigabe des Treibers (Pegel per Befehl e umschaltbar, Standard HIGH = frei).
+// Nur frei, solange ein Motor ein Tempo > 0 bekommt oder noch auslaeuft; bei
+// Tempo 0, Stopp, Watchdog oder Reset ist der Treiber gesperrt.
 const int ENABLE_PIN = 27;
-const int ENABLE_ON = HIGH;
+int enableOn = HIGH;                         // Pegel fuer "frei", per Befehl e umschaltbar
+bool enabled = false;
 const char *motorName[4] = { "M1 vorne links", "M2 vorne rechts",
                              "M3 hinten links", "M4 hinten rechts" };
 // Vorzeichen des Roh-PWM (Pin A > 0), bei dem das Rad vorwaerts rollt;
@@ -75,7 +79,8 @@ void writeMotor(int i, int v) {
 }
 
 void setEnable(bool on) {
-  digitalWrite(ENABLE_PIN, on ? ENABLE_ON : !ENABLE_ON);
+  enabled = on;
+  digitalWrite(ENABLE_PIN, on ? enableOn : !enableOn);
 }
 
 void stopAll() {
@@ -91,14 +96,15 @@ void printStatus() {
   Serial.println("---------------- Status ----------------");
   Serial.printf("Laeuft:          %s\n", running ? "ja" : "nein");
   Serial.printf("Freigabe (D%d):  %s\n", ENABLE_PIN,
-                digitalRead(ENABLE_PIN) == ENABLE_ON ? "an" : "gesperrt");
+                enabled ? "an" : "gesperrt");
+  Serial.printf("Freigabe-Pegel:  %s = frei\n", enableOn == HIGH ? "HIGH" : "LOW");
   Serial.printf("Beschleunigung:  %.0f PWM/s%s\n", accel, accel <= 0 ? " (sofort)" : "");
   Serial.printf("Gewaehlt:        %s\n", selected ? motorName[selected - 1] : "alle");
   for (int i = 0; i < 4; i++) {
     Serial.printf("%-17s %-11s Tempo %3d  jetzt %4d\n", motorName[i],
                   dir[i] > 0 ? "vorwaerts" : "rueckwaerts", speed[i], (int)actual[i]);
   }
-  Serial.println("Befehle: m <0..4> | v <0..255> | f | b | r | a <wert> | s | g | ?");
+  Serial.println("Befehle: m <0..4> | v <0..255> | f | b | r | a <wert> | e [0|1] | s | g | ?");
   Serial.println("----------------------------------------");
 }
 
@@ -155,6 +161,12 @@ void handleLine(String cmd) {
     case 'a':
       accel = max(arg, 0.0f);
       Serial.printf("Beschleunigung = %.0f\n", accel);
+      break;
+    case 'e':
+      // e 1: HIGH = frei, e 0: LOW = frei, e allein: umschalten
+      enableOn = cmd.length() > 1 ? (arg != 0 ? HIGH : LOW) : (enableOn == HIGH ? LOW : HIGH);
+      setEnable(enabled);                    // Zustand behalten, nur Pegel neu
+      Serial.printf("Freigabe-Pegel = %s\n", enableOn == HIGH ? "HIGH" : "LOW");
       break;
     case 'g':
       running = true;
@@ -224,10 +236,11 @@ void loop() {
   }
 
   ramp();
-  // Freigabe nur, solange gefahren wird und (bei motortest.py) Befehle kommen.
-  // Die Rampe darf noch auslaufen, danach sperren.
+  // Freigabe nur, solange ein Motor fahren soll oder die Rampe noch auslaeuft.
+  // Stehen alle Sollwerte auf 0 (oder Stopp/Watchdog), ist der Treiber gesperrt.
+  bool driving = target(0) || target(1) || target(2) || target(3);
   bool moving = actual[0] || actual[1] || actual[2] || actual[3];
-  setEnable(running || moving);
+  setEnable(driving || moving);
   digitalWrite(2, running ? HIGH : LOW);
 
   // Nur fuer motortest.py, damit der Serielle Monitor lesbar bleibt
@@ -235,9 +248,9 @@ void loop() {
     lastReport = millis();
     uint32_t sum = 0;
     for (int i = 0; i < 8; i++) sum += analogReadMilliVolts(BATT_PIN);
-    Serial.printf("@ %d %d %d %d %d %d %d %d %d\n",
+    Serial.printf("@ %d %d %d %d %d %d %d %d %d %d %d\n",
                   (int)actual[0], (int)actual[1], (int)actual[2], (int)actual[3],
                   target(0), target(1), target(2), target(3),
-                  (int)(sum / 8.0f * BATT_DIVIDER));
+                  (int)(sum / 8.0f * BATT_DIVIDER), enableOn, digitalRead(ENABLE_PIN));
   }
 }

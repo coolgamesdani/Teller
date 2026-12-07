@@ -16,6 +16,8 @@ Darunter Fahrmuster als Knoepfe; gehalten auch per Tastatur:
   A/D oder Pfeil links/rechts  seitwaerts
   Q/E                          drehen
   Leertaste/Esc                STOPP
+Rechts unten "Enable D27": Knopf polt um, bei welchem Pegel der Treiber
+freigegeben ist (HIGH oder LOW); darunter der Pegel, der gerade am Pin liegt.
 Fenster schliessen oder Kabel ziehen stoppt den Teller nach 0,5 s von selbst.
 """
 import sys, time
@@ -122,6 +124,8 @@ class MotorTest:
         self.letzte_antwort = 0
         self.falscher_sketch = False
         self.accel_senden = True
+        self.frei_pegel = None   # 1 = HIGH gibt frei, 0 = LOW gibt frei (vom Teller gemeldet)
+        self.pegel_d27 = None
         self.profil = [0.0] * 4  # Verschiebung der Profilstreifen
 
         root.title("Teller Motortest")
@@ -190,6 +194,17 @@ class MotorTest:
                  variable=self.accel, bg=HG, fg=TEXT, troughcolor=FELD, highlightthickness=0,
                  command=lambda _: setattr(self, "accel_senden", True)).grid(row=3, column=0)
 
+        enable = ttk.LabelFrame(unten, text=" Enable D27 ", padding=6)
+        enable.grid(row=0, column=2, sticky="n", padx=(10, 0))
+        ttk.Label(enable, text="Motor frei bei").grid(row=0, column=0, sticky="w")
+        self.pol_knopf = tk.Button(enable, text="?", width=12, relief="flat", bg=FELD, fg=TEXT,
+                                   activebackground="#37414b", font=("", 12, "bold"),
+                                   command=self.enable_umpolen)
+        self.pol_knopf.grid(row=1, column=0, pady=(2, 8))
+        ttk.Label(enable, text="D27 gerade").grid(row=2, column=0, sticky="w")
+        self.pegel_anzeige = tk.Label(enable, text="-", width=16, bg=FELD, fg=TEXT, font=("", 10, "bold"))
+        self.pegel_anzeige.grid(row=3, column=0, pady=2)
+
         # --- STOPP und Meldungen ---
         tk.Button(root, text="STOPP   (Leertaste)", bg=ROT, fg="white", activebackground="#e53935",
                   relief="flat", font=("", 16, "bold"), command=self.stopp).pack(fill="x", padx=10, pady=8)
@@ -219,6 +234,21 @@ class MotorTest:
         self.muster = name
         for i, s in enumerate(MUSTER[name]):
             self.soll[i] = s * self.tempo.get()
+
+    def enable_umpolen(self):
+        if self.ser and self.frei_pegel is not None:
+            self.senden("e %d" % (0 if self.frei_pegel else 1))
+
+    def enable_zeichnen(self):
+        if self.frei_pegel is None:
+            self.pol_knopf.config(text="?")
+            self.pegel_anzeige.config(text="-", bg=FELD)
+            return
+        self.pol_knopf.config(text="%s  ⇄" % ("HIGH" if self.frei_pegel else "LOW"))
+        frei = self.pegel_d27 == self.frei_pegel
+        self.pegel_anzeige.config(text="%s = %s" % ("HIGH" if self.pegel_d27 else "LOW",
+                                                     "frei" if frei else "gesperrt"),
+                                  bg=VOR if frei else ROT)
 
     def stopp(self):
         self.muster = None
@@ -302,7 +332,9 @@ class MotorTest:
     def zeile(self, z):
         if z.startswith("@"):
             teile = z[1:].split()
-            if len(teile) == 9:
+            if len(teile) >= 11:
+                self.frei_pegel, self.pegel_d27 = int(teile[9]), int(teile[10])
+            if len(teile) >= 9:
                 self.ist = [int(t) for t in teile[:4]]
                 self.akku = int(teile[8]) / 1000
                 self.letzte_antwort = time.time()
@@ -400,6 +432,7 @@ class MotorTest:
         c.create_text(180, 490, text="Rad anklicken = Motor waehlen", fill=GRAU, font=("", 8))
         for i, b in enumerate(self.balken):
             b.zeichnen(self.soll[i], self.ist[i], self.gewaehlt == i)
+        self.enable_zeichnen()
         self.root.after(BILD_INTERVALL, self.animieren)
 
     def beenden(self):
@@ -410,5 +443,8 @@ class MotorTest:
 
 if __name__ == "__main__":
     root = tk.Tk()
-    MotorTest(root, sys.argv[1] if len(sys.argv) > 1 else None)
-    root.mainloop()
+    app = MotorTest(root, sys.argv[1] if len(sys.argv) > 1 else None)
+    try:
+        root.mainloop()
+    except KeyboardInterrupt:  # Strg+C im Terminal: Motoren stoppen, Treiber sperren
+        app.beenden()
