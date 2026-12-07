@@ -1,0 +1,220 @@
+// ==========================================================
+// Motortest: die vier Fahrmotoren einzeln ueber USB-Serial ansteuern
+// (kein Bluetooth, keine Kalibrierung). Bedienung mit motortest.py oder
+// direkt im Seriellen Monitor (115200 Baud, Zeilenende "Neue Zeile").
+//
+// Befehle wie bei der Schrittmotor-Steuerung auf dem Test-ESP32:
+//   m <0..4>   Motor waehlen (0 = alle), gilt fuer die folgenden Befehle
+//   v <0..255> Tempo (roher PWM-Wert)
+//   f | b | r  Richtung vorwaerts | rueckwaerts | umkehren
+//   a <wert>   Beschleunigung in PWM-Stufen pro Sekunde (0 = sofort)
+//   g | s      Start | Stopp (s stoppt immer alle Motoren sofort)
+//   ?          Status
+// "vorwaerts" heisst: das Rad rollt vorwaerts (Einbaurichtung wie in Teller.ino).
+// Die Motoren laufen erst oberhalb der Anfahrschwelle (am Boden ~200..230).
+//
+// Fuer motortest.py:  M v1 v2 v3 v4   (je -255..255, + = Rad vorwaerts)
+// setzt alle Sollwerte auf einmal. Danach gilt ein Watchdog: kommt 500 ms
+// lang kein M-Befehl (Kabel ab, Fenster zu), stoppen alle Motoren.
+// Solange das laeuft, kommt alle 100 ms "@ ist1..ist4 soll1..soll4 akku_mV" zurueck.
+// ==========================================================
+
+const int motorPinA[4] = { 21, 5, 25, 27 };  // M1, M2, M3, M4
+const int motorPinB[4] = { 19, 17, 26, 14 };  // m1, m2, m3, m4
+const char *motorName[4] = { "M1 vorne links", "M2 vorne rechts",
+                             "M3 hinten links", "M4 hinten rechts" };
+// Vorzeichen des Roh-PWM (Pin A > 0), bei dem das Rad vorwaerts rollt;
+// folgt aus wheelForward * motorInvert in Teller.ino.
+const int forwardSign[4] = { 1, -1, 1, -1 };
+
+const int BATT_PIN = 33;
+const float BATT_DIVIDER = 28.0f / 10.0f;
+
+const unsigned long WATCHDOG = 500;          // ms ohne M-Befehl -> Stopp
+const unsigned long REPORT_INTERVAL = 100;
+
+// Einstellungen pro Motor wie bei der Schrittmotor-Steuerung
+int speed[4] = { 200, 200, 200, 200 };       // 0..255
+int dir[4] = { 1, 1, 1, 1 };                 // +1 vorwaerts, -1 rueckwaerts
+bool running = false;
+float accel = 400;                           // PWM-Stufen pro Sekunde, 0 = sofort
+
+float actual[4] = { 0, 0, 0, 0 };            // aktueller Wert (Rampe), + = vorwaerts
+int selected = 0;                            // 0 = alle, sonst 1..4
+bool remote = false;                         // von motortest.py gesteuert
+unsigned long lastRemote = 0;
+unsigned long lastReport = 0;
+unsigned long lastRamp = 0;
+String line;
+
+int target(int i) {
+  return running ? speed[i] * dir[i] : 0;
+}
+
+void writeMotor(int i, int v) {
+  int raw = v * forwardSign[i];
+  if (raw == 0) {
+    analogWrite(motorPinA[i], 255);          // beide HIGH = bremsen
+    analogWrite(motorPinB[i], 255);
+  } else if (raw > 0) {
+    analogWrite(motorPinA[i], raw);
+    analogWrite(motorPinB[i], 0);
+  } else {
+    analogWrite(motorPinA[i], 0);
+    analogWrite(motorPinB[i], -raw);
+  }
+}
+
+void stopAll() {
+  running = false;
+  for (int i = 0; i < 4; i++) {
+    actual[i] = 0;
+    writeMotor(i, 0);
+  }
+}
+
+void printStatus() {
+  Serial.println("---------------- Status ----------------");
+  Serial.printf("Laeuft:          %s\n", running ? "ja" : "nein");
+  Serial.printf("Beschleunigung:  %.0f PWM/s%s\n", accel, accel <= 0 ? " (sofort)" : "");
+  Serial.printf("Gewaehlt:        %s\n", selected ? motorName[selected - 1] : "alle");
+  for (int i = 0; i < 4; i++) {
+    Serial.printf("%-17s %-11s Tempo %3d  jetzt %4d\n", motorName[i],
+                  dir[i] > 0 ? "vorwaerts" : "rueckwaerts", speed[i], (int)actual[i]);
+  }
+  Serial.println("Befehle: m <0..4> | v <0..255> | f | b | r | a <wert> | s | g | ?");
+  Serial.println("----------------------------------------");
+}
+
+// Wendet f(i) auf den gewaehlten Motor bzw. alle an
+template <typename F> void forSelected(F f) {
+  for (int i = 0; i < 4; i++)
+    if (selected == 0 || selected == i + 1) f(i);
+}
+
+void handleLine(String cmd) {
+  cmd.trim();
+  if (cmd.length() == 0) return;
+  char c = cmd[0];
+  float arg = cmd.substring(1).toFloat();
+
+  if (c == 'M') {
+    int v[4];
+    if (sscanf(cmd.c_str() + 1, "%d %d %d %d", &v[0], &v[1], &v[2], &v[3]) != 4) {
+      Serial.println("Fehler: erwartet 'M v1 v2 v3 v4'");
+      return;
+    }
+    for (int i = 0; i < 4; i++) {
+      v[i] = constrain(v[i], -255, 255);
+      speed[i] = abs(v[i]);
+      if (v[i]) dir[i] = v[i] > 0 ? 1 : -1;
+    }
+    running = true;
+    remote = true;
+    lastRemote = millis();
+    return;
+  }
+
+  switch (c) {
+    case 'm':
+      selected = constrain((int)arg, 0, 4);
+      Serial.printf("Gewaehlt = %s\n", selected ? motorName[selected - 1] : "alle");
+      break;
+    case 'v':
+      forSelected([&](int i) { speed[i] = constrain((int)arg, 0, 255); });
+      Serial.printf("Tempo = %d\n", constrain((int)arg, 0, 255));
+      break;
+    case 'f':
+      forSelected([](int i) { dir[i] = 1; });
+      Serial.println("Richtung = vorwaerts");
+      break;
+    case 'b':
+      forSelected([](int i) { dir[i] = -1; });
+      Serial.println("Richtung = rueckwaerts");
+      break;
+    case 'r':
+      forSelected([](int i) { dir[i] = -dir[i]; });
+      Serial.println("Richtung umgekehrt");
+      break;
+    case 'a':
+      accel = max(arg, 0.0f);
+      Serial.printf("Beschleunigung = %.0f\n", accel);
+      break;
+    case 'g':
+      running = true;
+      Serial.println("Start");
+      break;
+    case 's':
+      stopAll();
+      remote = false;
+      Serial.println("Stopp");
+      break;
+    case '?':
+      printStatus();
+      break;
+    default:
+      Serial.printf("Unbekannter Befehl: %s\n'?' fuer Hilfe\n", cmd.c_str());
+  }
+}
+
+// Bewegt actual[] mit der eingestellten Beschleunigung auf den Sollwert zu.
+void ramp() {
+  unsigned long now = millis();
+  float dt = (now - lastRamp) / 1000.0f;
+  lastRamp = now;
+  for (int i = 0; i < 4; i++) {
+    float t = target(i);
+    if (accel <= 0) {
+      actual[i] = t;
+    } else {
+      float step = accel * dt;
+      if (actual[i] < t) actual[i] = min(actual[i] + step, t);
+      else actual[i] = max(actual[i] - step, t);
+    }
+    writeMotor(i, (int)actual[i]);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  for (int i = 0; i < 4; i++) {
+    pinMode(motorPinA[i], OUTPUT);
+    pinMode(motorPinB[i], OUTPUT);
+  }
+  stopAll();                                 // anders als der Schrittmotor-Sketch: steht nach dem Start
+  pinMode(2, OUTPUT);
+  Serial.println("ESP32 Motortest (Fahrmotoren) bereit");
+  printStatus();
+}
+
+void loop() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      handleLine(line);
+      line = "";
+    } else if (line.length() < 64) {
+      line += c;
+    }
+  }
+
+  if (remote && millis() - lastRemote > WATCHDOG) {
+    stopAll();
+    remote = false;
+    Serial.println("Watchdog: keine Verbindung, Motoren gestoppt");
+  }
+
+  ramp();
+  digitalWrite(2, running ? HIGH : LOW);
+
+  // Nur fuer motortest.py, damit der Serielle Monitor lesbar bleibt
+  if (remote && millis() - lastReport >= REPORT_INTERVAL) {
+    lastReport = millis();
+    uint32_t sum = 0;
+    for (int i = 0; i < 8; i++) sum += analogReadMilliVolts(BATT_PIN);
+    Serial.printf("@ %d %d %d %d %d %d %d %d %d\n",
+                  (int)actual[0], (int)actual[1], (int)actual[2], (int)actual[3],
+                  target(0), target(1), target(2), target(3),
+                  (int)(sum / 8.0f * BATT_DIVIDER));
+  }
+}
