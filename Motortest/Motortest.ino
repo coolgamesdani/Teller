@@ -10,6 +10,9 @@
 //   a <wert>   Beschleunigung in PWM-Stufen pro Sekunde (0 = sofort)
 //   g | s      Start | Stopp (s stoppt immer alle Motoren sofort)
 //   e [0|1]    Freigabe-Pegel an D27: e 1 = HIGH frei, e 0 = LOW frei, e = umschalten
+//   d          Diagnose Schrittmotor: 10 s lang 2 Schritte/s, DIR wechselt alle
+//              2,5 s, jede Sekunde die gemessenen Pegel an STEP/DIR/Enable
+//              (fuer LED/Multimeter; der Motor sollte hoerbar ticken). s bricht ab.
 //   ?          Status
 // "vorwaerts" heisst: das Rad rollt vorwaerts (Einbaurichtung wie in Teller.ino).
 // Die Motoren laufen erst oberhalb der Anfahrschwelle (am Boden ~200..230).
@@ -22,6 +25,7 @@
 // "@ ist1..ist4 soll1..soll4 akku_mV freipegel pegel_d27 schrittmotor(1..4) skala"
 // zurueck (Schritte/s = Tempo * skala).
 // ==========================================================
+#include "driver/gpio.h"
 
 // Am Test-ESP32 haengt an M1 ein Schrittmotor-Treiber (STEP/DIR/Enable) statt
 // eines DC-Motors. GPIO 27 und 14 sind in Teller.ino die Pins von M4, M4 ist
@@ -30,13 +34,13 @@ const int motorPinA[4] = { -1, 5, 25, -1 };   // M1, M2, M3, M4
 const int motorPinB[4] = { -1, 17, 26, -1 };  // m1, m2, m3, m4
 
 // Schrittmotor an M1: Tempo 1 entspricht STEP_SCALE Schritten/s
-// (255 -> 1020 Schritte/s). Takt per LEDC mit 50 % Tastgrad.
+// (255 -> 4080 Schritte/s). Takt per LEDC mit 50 % Tastgrad.
 // GPIO 12 ist ein Strapping-Pin: ist er beim Booten HIGH, startet der ESP32
 // nicht (Flash-Spannung 1,8 V). Der Treibereingang darf ihn nicht hochziehen.
 const int STEP_MOTOR = 0;                    // Index des Schrittmotors (M1)
 const int STEP_PIN = 12;
 const int DIR_PIN = 14;
-const int STEP_SCALE = 4;
+const int STEP_SCALE = 16;
 const int STEP_RES = 12;                     // Bit, erlaubt ~20 Hz .. 19 kHz
 const int STEP_MIN_HZ = 20;                  // darunter steht der Motor
 uint32_t stepHz = 0;
@@ -135,7 +139,7 @@ void printStatus() {
     if (i == STEP_MOTOR) Serial.printf("  (Schrittmotor, %u Schritte/s)", stepHz);
     Serial.println();
   }
-  Serial.println("Befehle: m <0..4> | v <0..255> | f | b | r | a <wert> | e [0|1] | s | g | ?");
+  Serial.println("Befehle: m <0..4> | v <0..255> | f | b | r | a <wert> | e [0|1] | d | s | g | ?");
   Serial.println("----------------------------------------");
 }
 
@@ -143,6 +147,85 @@ void printStatus() {
 template <typename F> void forSelected(F f) {
   for (int i = 0; i < 4; i++)
     if (selected == 0 || selected == i + 1) f(i);
+}
+
+// Pegel, der wirklich am Pin anliegt (Eingang zusaetzlich zum Ausgang aktiv)
+const char *pinLevel(int pin) {
+  return gpio_get_level((gpio_num_t)pin) ? "HIGH" : "LOW ";
+}
+
+void diagnose() {
+  const unsigned long DAUER = 10000, SCHRITT = 500, RICHTUNG = 2500;
+  stopAll();
+  remote = false;
+  Serial.printf("Diagnose: STEP D%d, DIR D%d, Enable D%d (frei bei %s). 's' bricht ab.\n",
+                STEP_PIN, DIR_PIN, ENABLE_PIN, enableOn == HIGH ? "HIGH" : "LOW");
+  Serial.println("Erwartet: STEP wechselt 4x pro Sekunde (2 Schritte/s), DIR alle 2,5 s,");
+  Serial.println("Enable steht auf frei. Der Motor sollte 2x pro Sekunde ticken.");
+
+  // Takt von Hand statt per LEDC, damit man ihn mit LED/Multimeter sieht
+  ledcDetach(STEP_PIN);
+  pinMode(STEP_PIN, OUTPUT);
+  for (int pin : { STEP_PIN, DIR_PIN, ENABLE_PIN })
+    gpio_set_direction((gpio_num_t)pin, GPIO_MODE_INPUT_OUTPUT);
+  setEnable(true);
+
+  int step = LOW, dirLevel = HIGH, steps = 0;
+  bool sawHigh = false, sawLow = false;      // STEP seit der letzten Zeile gemessen
+  unsigned long start = millis(), lastStep = 0, lastPrint = 0;
+  bool abort = false;
+  digitalWrite(DIR_PIN, dirLevel);
+  while (millis() - start < DAUER && !abort) {
+    unsigned long t = millis() - start;
+    int wantDir = (t / RICHTUNG) % 2 ? LOW : HIGH;
+    if (wantDir != dirLevel) {
+      dirLevel = wantDir;
+      digitalWrite(DIR_PIN, dirLevel);
+      Serial.printf("  DIR -> %s\n", dirLevel ? "HIGH" : "LOW");
+    }
+    if (t - lastStep >= SCHRITT / 2) {
+      lastStep = t;
+      step = !step;
+      digitalWrite(STEP_PIN, step);
+      if (step) steps++;
+    }
+    if (gpio_get_level((gpio_num_t)STEP_PIN)) sawHigh = true; else sawLow = true;
+    if (t - lastPrint >= 1000) {
+      lastPrint = t;
+      Serial.printf("  %2lus  gemessen: STEP %s  DIR %s  Enable %s  (%d Schritte)\n", t / 1000,
+                    sawHigh && sawLow ? "wechselt" : (sawHigh ? "nur HIGH" : "nur LOW "),
+                    pinLevel(DIR_PIN), pinLevel(ENABLE_PIN), steps);
+      sawHigh = sawLow = false;
+    }
+    while (Serial.available())
+      if (Serial.read() == 's') abort = true;
+    delay(1);
+  }
+
+  digitalWrite(STEP_PIN, LOW);
+  setEnable(false);
+  // Pin-Kontrolle: soll-Pegel setzen und zuruecklesen
+  bool ok = true;
+  for (int pin : { STEP_PIN, DIR_PIN, ENABLE_PIN }) {
+    for (int level : { HIGH, LOW }) {
+      digitalWrite(pin, level);
+      delayMicroseconds(50);
+      if (gpio_get_level((gpio_num_t)pin) != level) {
+        Serial.printf("  FEHLER: D%d bleibt nicht %s - Kurzschluss oder Ueberlast am Pin?\n",
+                      pin, level ? "HIGH" : "LOW");
+        ok = false;
+      }
+    }
+  }
+  setEnable(false);
+  digitalWrite(DIR_PIN, LOW);
+  ledcAttach(STEP_PIN, 1000, STEP_RES);
+  ledcWrite(STEP_PIN, 0);
+  stepHz = 0;
+  Serial.printf("Diagnose %s: %d Schritte ausgegeben, Pins %s.\n", abort ? "abgebrochen" : "fertig",
+                steps, ok ? "lassen sich alle schalten" : "FEHLERHAFT");
+  Serial.println("Tickt der Motor nicht, obwohl die Pegel stimmen: Treiber pruefen");
+  Serial.println("(Motorspannung, gemeinsames GND, RESET/SLEEP auf HIGH, Strom-Poti, Enable-Pegel).");
 }
 
 void handleLine(String cmd) {
@@ -207,6 +290,9 @@ void handleLine(String cmd) {
       stopAll();
       remote = false;
       Serial.println("Stopp");
+      break;
+    case 'd':
+      diagnose();
       break;
     case '?':
       printStatus();

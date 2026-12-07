@@ -18,6 +18,7 @@ Darunter Fahrmuster als Knoepfe; gehalten auch per Tastatur:
   Leertaste/Esc                STOPP
 Rechts unten "Enable D27": Knopf polt um, bei welchem Pegel der Treiber
 freigegeben ist (HIGH oder LOW); darunter der Pegel, der gerade am Pin liegt.
+"Diagnose" laesst den Schrittmotor 10 s langsam ticken und meldet die Pin-Pegel.
 Fenster schliessen oder Kabel ziehen stoppt den Teller nach 0,5 s von selbst.
 """
 import sys, time
@@ -104,6 +105,12 @@ class Balken:
         if not skala:  # Schrittmotoren haben keine Anfahrschwelle
             c.create_rectangle(self.x(-SCHWELLE_RUECK[i]), y0, self.x(SCHWELLE_VOR[i]), y1, fill=TOT, outline="")
             c.create_text(self.x(0), y1 + 7, text="brummt nur", fill="#b39b45", font=("", 7))
+        m = self.app.max_tempo.get()
+        if m < 255:  # gesperrter Bereich jenseits des Max. Tempos
+            for a, b in ((-255, -m), (m, 255)):
+                c.create_rectangle(self.x(a), y0, self.x(b), y1, fill="#3a1d1d", outline="")
+            for v in (-m, m):
+                c.create_line(self.x(v), y0 - 3, self.x(v), y1 + 3, fill=ROT, width=2)
         for v in (-255, -128, 128, 255):
             c.create_line(self.x(v), y1, self.x(v), y1 + 4, fill=GRAU)
         c.create_text(self.x(-255), y1 + 7, text="rueckw.", anchor="w", fill=RUECK, font=("", 7))
@@ -200,6 +207,13 @@ class MotorTest:
         tk.Scale(regler, from_=0, to=1000, resolution=50, orient="horizontal", length=190,
                  variable=self.accel, bg=HG, fg=TEXT, troughcolor=FELD, highlightthickness=0,
                  command=lambda _: setattr(self, "accel_senden", True)).grid(row=3, column=0)
+        self.max_text = ttk.Label(regler)
+        self.max_text.grid(row=4, column=0, sticky="w")
+        self.max_tempo = tk.IntVar(value=255)
+        tk.Scale(regler, from_=0, to=255, orient="horizontal", length=190, variable=self.max_tempo,
+                 bg=HG, fg=TEXT, troughcolor=FELD, highlightthickness=0,
+                 command=lambda _: self.begrenzen()).grid(row=5, column=0)
+        self.max_anzeigen()
 
         enable = ttk.LabelFrame(unten, text=" Enable D27 ", padding=6)
         enable.grid(row=0, column=2, sticky="n", padx=(10, 0))
@@ -211,11 +225,12 @@ class MotorTest:
         ttk.Label(enable, text="D27 gerade").grid(row=2, column=0, sticky="w")
         self.pegel_anzeige = tk.Label(enable, text="-", width=16, bg=FELD, fg=TEXT, font=("", 10, "bold"))
         self.pegel_anzeige.grid(row=3, column=0, pady=2)
+        ttk.Button(enable, text="Diagnose (10 s)", command=self.diagnose).grid(row=4, column=0, pady=(8, 0))
 
         # --- STOPP und Meldungen ---
         tk.Button(root, text="STOPP   (Leertaste)", bg=ROT, fg="white", activebackground="#e53935",
                   relief="flat", font=("", 16, "bold"), command=self.stopp).pack(fill="x", padx=10, pady=8)
-        self.log = tk.Text(root, height=4, bg=FELD, fg=GRAU, relief="flat", font=("monospace", 9))
+        self.log = tk.Text(root, height=7, bg=FELD, fg=GRAU, relief="flat", font=("monospace", 9))
         self.log.pack(fill="x", padx=10, pady=(0, 10))
 
         root.bind("<space>", lambda _: self.stopp())
@@ -234,13 +249,32 @@ class MotorTest:
 
     # ---------- Bedienung ----------
     def setze(self, i, v):
-        self.soll[i] = max(-255, min(255, int(v)))
+        m = self.max_tempo.get()
+        self.soll[i] = max(-m, min(m, int(v)))
         self.gewaehlt = i
 
     def muster_setzen(self, name):
         self.muster = name
         for i, s in enumerate(MUSTER[name]):
-            self.soll[i] = s * self.tempo.get()
+            self.soll[i] = s * min(self.tempo.get(), self.max_tempo.get())
+
+    def begrenzen(self):
+        """Max. Tempo geaendert: laufende Sollwerte sofort mitkappen."""
+        m = self.max_tempo.get()
+        self.soll = [max(-m, min(m, v)) for v in self.soll]
+        self.max_anzeigen()
+
+    def max_anzeigen(self):
+        m = self.max_tempo.get()
+        extra = "  = %d Schritte/s" % (m * self.skala) if self.skala else ""
+        self.max_text.config(text="Max. Tempo (alle Motoren)%s" % extra)
+
+    def diagnose(self):
+        """Schrittmotor-Test der Firmware; Ausgabe erscheint unten im Meldungsfeld."""
+        if self.ser:
+            self.stopp()
+            self.meldung("Diagnose laeuft 10 s - Motor sollte 2x pro Sekunde ticken")
+            self.senden("d")
 
     def enable_umpolen(self):
         if self.ser and self.frei_pegel is not None:
@@ -341,7 +375,9 @@ class MotorTest:
             teile = z[1:].split()
             if len(teile) >= 13:
                 self.schritt = int(teile[11]) - 1 if int(teile[11]) else None
-                self.skala = int(teile[12])
+                if int(teile[12]) != self.skala:
+                    self.skala = int(teile[12])
+                    self.max_anzeigen()
             if len(teile) >= 11:
                 self.frei_pegel, self.pegel_d27 = int(teile[9]), int(teile[10])
             if len(teile) >= 9:
@@ -351,7 +387,7 @@ class MotorTest:
             return
         if not z:
             return
-        if "Schrittmotor" in z or "Unbekannter Befehl: M" in z:
+        if "Schrittmotor-Steuerung" in z or "Unbekannter Befehl: M" in z:  # der alte Sketch
             if not self.falscher_sketch:
                 self.falscher_sketch = True
                 self.senden("s")  # andere Firmware: wenigstens anhalten
