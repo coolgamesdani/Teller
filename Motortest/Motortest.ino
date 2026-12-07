@@ -15,12 +15,20 @@
 //
 // Fuer motortest.py:  M v1 v2 v3 v4   (je -255..255, + = Rad vorwaerts)
 // setzt alle Sollwerte auf einmal. Danach gilt ein Watchdog: kommt 500 ms
-// lang kein M-Befehl (Kabel ab, Fenster zu), stoppen alle Motoren.
+// lang kein M-Befehl (Kabel ab, Fenster zu), stoppen alle Motoren und der
+// Treiber wird ueber ENABLE_PIN (GPIO 27) gesperrt.
 // Solange das laeuft, kommt alle 100 ms "@ ist1..ist4 soll1..soll4 akku_mV" zurueck.
 // ==========================================================
 
-const int motorPinA[4] = { 21, 5, 25, 27 };  // M1, M2, M3, M4
-const int motorPinB[4] = { 19, 17, 26, 14 };  // m1, m2, m3, m4
+// Am Test-ESP32 ist GPIO 27 (in Teller.ino Pin A von M4) die Freigabe des
+// Motortreibers, M4 ist darum nicht angeschlossen (-1).
+const int motorPinA[4] = { 21, 5, 25, -1 };   // M1, M2, M3, M4
+const int motorPinB[4] = { 19, 17, 26, -1 };  // m1, m2, m3, m4
+
+// Freigabe des Treibers: HIGH = Motoren duerfen laufen. Ist nur HIGH, solange
+// Befehle kommen; nach Stopp, Watchdog oder Reset ist der Treiber gesperrt.
+const int ENABLE_PIN = 27;
+const int ENABLE_ON = HIGH;
 const char *motorName[4] = { "M1 vorne links", "M2 vorne rechts",
                              "M3 hinten links", "M4 hinten rechts" };
 // Vorzeichen des Roh-PWM (Pin A > 0), bei dem das Rad vorwaerts rollt;
@@ -52,6 +60,7 @@ int target(int i) {
 }
 
 void writeMotor(int i, int v) {
+  if (motorPinA[i] < 0) return;
   int raw = v * forwardSign[i];
   if (raw == 0) {
     analogWrite(motorPinA[i], 255);          // beide HIGH = bremsen
@@ -65,8 +74,13 @@ void writeMotor(int i, int v) {
   }
 }
 
+void setEnable(bool on) {
+  digitalWrite(ENABLE_PIN, on ? ENABLE_ON : !ENABLE_ON);
+}
+
 void stopAll() {
   running = false;
+  setEnable(false);
   for (int i = 0; i < 4; i++) {
     actual[i] = 0;
     writeMotor(i, 0);
@@ -76,6 +90,8 @@ void stopAll() {
 void printStatus() {
   Serial.println("---------------- Status ----------------");
   Serial.printf("Laeuft:          %s\n", running ? "ja" : "nein");
+  Serial.printf("Freigabe (D%d):  %s\n", ENABLE_PIN,
+                digitalRead(ENABLE_PIN) == ENABLE_ON ? "an" : "gesperrt");
   Serial.printf("Beschleunigung:  %.0f PWM/s%s\n", accel, accel <= 0 ? " (sofort)" : "");
   Serial.printf("Gewaehlt:        %s\n", selected ? motorName[selected - 1] : "alle");
   for (int i = 0; i < 4; i++) {
@@ -176,8 +192,11 @@ void ramp() {
 }
 
 void setup() {
+  pinMode(ENABLE_PIN, OUTPUT);               // zuerst sperren, bevor irgendwas anlaeuft
+  setEnable(false);
   Serial.begin(115200);
   for (int i = 0; i < 4; i++) {
+    if (motorPinA[i] < 0) continue;
     pinMode(motorPinA[i], OUTPUT);
     pinMode(motorPinB[i], OUTPUT);
   }
@@ -205,6 +224,10 @@ void loop() {
   }
 
   ramp();
+  // Freigabe nur, solange gefahren wird und (bei motortest.py) Befehle kommen.
+  // Die Rampe darf noch auslaufen, danach sperren.
+  bool moving = actual[0] || actual[1] || actual[2] || actual[3];
+  setEnable(running || moving);
   digitalWrite(2, running ? HIGH : LOW);
 
   // Nur fuer motortest.py, damit der Serielle Monitor lesbar bleibt
