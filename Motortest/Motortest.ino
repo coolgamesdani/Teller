@@ -34,13 +34,13 @@ const int motorPinA[4] = { -1, 5, 25, -1 };   // M1, M2, M3, M4
 const int motorPinB[4] = { -1, 17, 26, -1 };  // m1, m2, m3, m4
 
 // Schrittmotor an M1: Tempo 1 entspricht STEP_SCALE Schritten/s
-// (255 -> 4080 Schritte/s). Takt per LEDC mit 50 % Tastgrad.
+// (255 -> 10200 Schritte/s). Takt per LEDC mit 50 % Tastgrad.
 // GPIO 12 ist ein Strapping-Pin: ist er beim Booten HIGH, startet der ESP32
 // nicht (Flash-Spannung 1,8 V). Der Treibereingang darf ihn nicht hochziehen.
 const int STEP_MOTOR = 0;                    // Index des Schrittmotors (M1)
 const int STEP_PIN = 12;
 const int DIR_PIN = 14;
-const int STEP_SCALE = 16;
+const int STEP_SCALE = 40;
 const int STEP_RES = 12;                     // Bit, erlaubt ~20 Hz .. 19 kHz
 const int STEP_MIN_HZ = 20;                  // darunter steht der Motor
 uint32_t stepHz = 0;
