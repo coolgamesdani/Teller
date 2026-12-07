@@ -19,13 +19,27 @@
 // lang kein M-Befehl (Kabel ab, Fenster zu), stoppen alle Motoren und der
 // Treiber wird ueber ENABLE_PIN (GPIO 27) gesperrt.
 // Solange das laeuft, kommt alle 100 ms
-// "@ ist1..ist4 soll1..soll4 akku_mV freipegel pegel_d27" zurueck.
+// "@ ist1..ist4 soll1..soll4 akku_mV freipegel pegel_d27 schrittmotor(1..4) skala"
+// zurueck (Schritte/s = Tempo * skala).
 // ==========================================================
 
-// Am Test-ESP32 ist GPIO 27 (in Teller.ino Pin A von M4) die Freigabe des
-// Motortreibers, M4 ist darum nicht angeschlossen (-1).
-const int motorPinA[4] = { 21, 5, 25, -1 };   // M1, M2, M3, M4
-const int motorPinB[4] = { 19, 17, 26, -1 };  // m1, m2, m3, m4
+// Am Test-ESP32 haengt an M1 ein Schrittmotor-Treiber (STEP/DIR/Enable) statt
+// eines DC-Motors. GPIO 27 und 14 sind in Teller.ino die Pins von M4, M4 ist
+// darum nicht angeschlossen (-1).
+const int motorPinA[4] = { -1, 5, 25, -1 };   // M1, M2, M3, M4
+const int motorPinB[4] = { -1, 17, 26, -1 };  // m1, m2, m3, m4
+
+// Schrittmotor an M1: Tempo 1 entspricht STEP_SCALE Schritten/s
+// (255 -> 1020 Schritte/s). Takt per LEDC mit 50 % Tastgrad.
+// GPIO 12 ist ein Strapping-Pin: ist er beim Booten HIGH, startet der ESP32
+// nicht (Flash-Spannung 1,8 V). Der Treibereingang darf ihn nicht hochziehen.
+const int STEP_MOTOR = 0;                    // Index des Schrittmotors (M1)
+const int STEP_PIN = 12;
+const int DIR_PIN = 14;
+const int STEP_SCALE = 4;
+const int STEP_RES = 12;                     // Bit, erlaubt ~20 Hz .. 19 kHz
+const int STEP_MIN_HZ = 20;                  // darunter steht der Motor
+uint32_t stepHz = 0;
 
 // Freigabe des Treibers (Pegel per Befehl e umschaltbar, Standard HIGH = frei).
 // Nur frei, solange ein Motor ein Tempo > 0 bekommt oder noch auslaeuft; bei
@@ -63,7 +77,22 @@ int target(int i) {
   return running ? speed[i] * dir[i] : 0;
 }
 
+void writeStepper(int v) {
+  uint32_t hz = abs(v) * STEP_SCALE;
+  if (hz < STEP_MIN_HZ) hz = 0;
+  if (hz == stepHz) return;
+  if (hz == 0) {
+    ledcWrite(STEP_PIN, 0);
+  } else {
+    digitalWrite(DIR_PIN, v * forwardSign[STEP_MOTOR] > 0 ? HIGH : LOW);
+    ledcChangeFrequency(STEP_PIN, hz, STEP_RES);
+    if (stepHz == 0) ledcWrite(STEP_PIN, 1 << (STEP_RES - 1));
+  }
+  stepHz = hz;
+}
+
 void writeMotor(int i, int v) {
+  if (i == STEP_MOTOR) { writeStepper(v); return; }
   if (motorPinA[i] < 0) return;
   int raw = v * forwardSign[i];
   if (raw == 0) {
@@ -101,8 +130,10 @@ void printStatus() {
   Serial.printf("Beschleunigung:  %.0f PWM/s%s\n", accel, accel <= 0 ? " (sofort)" : "");
   Serial.printf("Gewaehlt:        %s\n", selected ? motorName[selected - 1] : "alle");
   for (int i = 0; i < 4; i++) {
-    Serial.printf("%-17s %-11s Tempo %3d  jetzt %4d\n", motorName[i],
+    Serial.printf("%-17s %-11s Tempo %3d  jetzt %4d", motorName[i],
                   dir[i] > 0 ? "vorwaerts" : "rueckwaerts", speed[i], (int)actual[i]);
+    if (i == STEP_MOTOR) Serial.printf("  (Schrittmotor, %u Schritte/s)", stepHz);
+    Serial.println();
   }
   Serial.println("Befehle: m <0..4> | v <0..255> | f | b | r | a <wert> | e [0|1] | s | g | ?");
   Serial.println("----------------------------------------");
@@ -207,6 +238,9 @@ void setup() {
   pinMode(ENABLE_PIN, OUTPUT);               // zuerst sperren, bevor irgendwas anlaeuft
   setEnable(false);
   Serial.begin(115200);
+  pinMode(DIR_PIN, OUTPUT);
+  ledcAttach(STEP_PIN, 1000, STEP_RES);
+  ledcWrite(STEP_PIN, 0);
   for (int i = 0; i < 4; i++) {
     if (motorPinA[i] < 0) continue;
     pinMode(motorPinA[i], OUTPUT);
@@ -248,9 +282,10 @@ void loop() {
     lastReport = millis();
     uint32_t sum = 0;
     for (int i = 0; i < 8; i++) sum += analogReadMilliVolts(BATT_PIN);
-    Serial.printf("@ %d %d %d %d %d %d %d %d %d %d %d\n",
+    Serial.printf("@ %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
                   (int)actual[0], (int)actual[1], (int)actual[2], (int)actual[3],
                   target(0), target(1), target(2), target(3),
-                  (int)(sum / 8.0f * BATT_DIVIDER), enableOn, digitalRead(ENABLE_PIN));
+                  (int)(sum / 8.0f * BATT_DIVIDER), enableOn, digitalRead(ENABLE_PIN),
+                  STEP_MOTOR + 1, STEP_SCALE);
   }
 }

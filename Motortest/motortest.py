@@ -61,8 +61,10 @@ def farbe(v):
     return GRAU if v == 0 else (VOR if v > 0 else RUECK)
 
 
-def richtung(v):
-    return "steht" if v == 0 else ("vorw. %d" % v if v > 0 else "rueckw. %d" % -v)
+def richtung(v, skala=0):
+    """Text fuer einen Wert; mit skala (Schrittmotor) in Schritten/s."""
+    wert = "%d/s" % (abs(v) * skala) if skala else "%d" % abs(v)
+    return "steht" if v == 0 else ("vorw. " if v > 0 else "rueckw. ") + wert
 
 
 class Balken:
@@ -92,13 +94,16 @@ class Balken:
         c, i = self.c, self.i
         c.delete("all")
         c.config(highlightbackground=AUSWAHL if gewaehlt else FELD)
-        c.create_text(8, 11, text=NAMEN[i], anchor="w", fill=TEXT, font=("", 10, "bold"))
-        c.create_text(self.W - 8, 11, text="soll %s   ist %s" % (richtung(soll), richtung(ist)),
+        skala = self.app.skala if self.app.schritt == i else 0
+        c.create_text(8, 11, text=NAMEN[i] + ("  (Schrittmotor)" if skala else ""),
+                      anchor="w", fill=TEXT, font=("", 10, "bold"))
+        c.create_text(self.W - 8, 11, text="soll %s   ist %s" % (richtung(soll, skala), richtung(ist, skala)),
                       anchor="e", fill=TEXT, font=("", 10))
         y0, y1 = 26, 50
         c.create_rectangle(self.x(-255), y0, self.x(255), y1, fill="#14181c", outline="")
-        c.create_rectangle(self.x(-SCHWELLE_RUECK[i]), y0, self.x(SCHWELLE_VOR[i]), y1, fill=TOT, outline="")
-        c.create_text(self.x(0), y1 + 7, text="brummt nur", fill="#b39b45", font=("", 7))
+        if not skala:  # Schrittmotoren haben keine Anfahrschwelle
+            c.create_rectangle(self.x(-SCHWELLE_RUECK[i]), y0, self.x(SCHWELLE_VOR[i]), y1, fill=TOT, outline="")
+            c.create_text(self.x(0), y1 + 7, text="brummt nur", fill="#b39b45", font=("", 7))
         for v in (-255, -128, 128, 255):
             c.create_line(self.x(v), y1, self.x(v), y1 + 4, fill=GRAU)
         c.create_text(self.x(-255), y1 + 7, text="rueckw.", anchor="w", fill=RUECK, font=("", 7))
@@ -126,6 +131,8 @@ class MotorTest:
         self.accel_senden = True
         self.frei_pegel = None   # 1 = HIGH gibt frei, 0 = LOW gibt frei (vom Teller gemeldet)
         self.pegel_d27 = None
+        self.schritt = None      # Index des Schrittmotors (vom Teller gemeldet)
+        self.skala = 0           # Schritte/s je Tempo-Stufe
         self.profil = [0.0] * 4  # Verschiebung der Profilstreifen
 
         root.title("Teller Motortest")
@@ -332,6 +339,9 @@ class MotorTest:
     def zeile(self, z):
         if z.startswith("@"):
             teile = z[1:].split()
+            if len(teile) >= 13:
+                self.schritt = int(teile[11]) - 1 if int(teile[11]) else None
+                self.skala = int(teile[12])
             if len(teile) >= 11:
                 self.frei_pegel, self.pegel_d27 = int(teile[9]), int(teile[10])
             if len(teile) >= 9:
@@ -420,10 +430,11 @@ class MotorTest:
                 c.create_line(xp - 12, ys, xp + 12, ys, fill=TEXT, width=2, dash=(3, 2))
             # Beschriftung
             xt = x1 + 8 if links else x0 - 8
-            c.create_text(xt, y1 + 14, text="M%d  %s" % (i + 1, richtung(ist)),
+            skala = self.skala if self.schritt == i else 0
+            c.create_text(xt, y1 + 14, text="M%d  %s" % (i + 1, richtung(ist, skala)),
                           anchor="w" if links else "e", fill=TEXT, font=("", 9, "bold"))
             schwelle = SCHWELLE_VOR[i] if ist > 0 else SCHWELLE_RUECK[i]
-            if ist and abs(ist) < schwelle:
+            if ist and abs(ist) < schwelle and not skala:
                 c.create_text(xt, y1 + 28, text="< Schwelle", anchor="w" if links else "e",
                               fill="#d4b44a", font=("", 8))
         c.create_text(180, 268, text=self.bewegung(), fill=TEXT, font=("", 13, "bold"), width=180)
